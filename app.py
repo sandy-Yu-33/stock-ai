@@ -1,592 +1,435 @@
-from datetime import datetime, timedelta
-import math
-import re
-import warnings
-import io
-from io import StringIO
-
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import streamlit as st
-import yfinance as yf
 
-warnings.filterwarnings("ignore")
+st.set_page_config(page_title="個股量價與基本面分析儀表板", layout="wide")
 
-try:
-    import requests
-except Exception:
-    requests = None
-
-st.set_page_config(
-    page_title="33 專業操盤系統 V17.0 中文名稱完美對應版",
-    page_icon="🎯",
-    layout="wide",
-    initial_sidebar_state="expanded",
+# 自訂深色漸層卡片樣式
+st.markdown(
+    """
+    <style>
+    .stApp {
+        background: radial-gradient(circle at top left, #172554 0%, #090d16 55%, #05070d 100%);
+        color: #f8fafc;
+    }
+    .hero-card {
+        background: linear-gradient(120deg, rgba(30, 58, 138, 0.75), rgba(88, 28, 135, 0.55));
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 18px;
+        padding: 24px 28px;
+        margin-bottom: 18px;
+    }
+    .panel-card {
+        background: rgba(15, 23, 42, 0.78);
+        border: 1px solid rgba(148, 163, 184, 0.18);
+        border-radius: 16px;
+        padding: 20px;
+        margin-bottom: 16px;
+    }
+    .tag-pill {
+        display: inline-block;
+        padding: 4px 12px;
+        margin-right: 8px;
+        margin-top: 6px;
+        border-radius: 999px;
+        background: rgba(56, 189, 248, 0.16);
+        border: 1px solid rgba(56, 189, 248, 0.35);
+        color: #7dd3fc;
+        font-size: 0.85rem;
+    }
+    .big-price {
+        font-size: 3rem;
+        font-weight: 800;
+        line-height: 1.1;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
-# -----------------------------
-# Theme / CSS
-# -----------------------------
-st.markdown("""
-<style>
-.block-container {padding-top: 1.1rem; padding-bottom: 2rem;}
-.support-box { 
-    background: linear-gradient(135deg, rgba(16, 185, 129, 0.1) 0%, rgba(6, 95, 70, 0.2) 100%); 
-    border-left: 5px solid #10b981; 
-    padding: 16px; border-radius: 10px; margin-bottom: 10px;
-    border: 1px solid rgba(16, 185, 129, 0.3); 
-}
-.resistance-box { 
-    background: linear-gradient(135deg, rgba(239, 68, 68, 0.1) 0%, rgba(153, 27, 27, 0.2) 100%); 
-    border-left: 5px solid #ef4444; 
-    padding: 16px; border-radius: 10px; margin-bottom: 10px;
-    border: 1px solid rgba(239, 68, 68, 0.3); 
-}
-.trade-box {
-    background: linear-gradient(135deg, rgba(56, 189, 248, 0.1) 0%, rgba(3, 105, 161, 0.2) 100%);
-    border-left: 5px solid #38bdf8;
-    padding: 16px; border-radius: 10px; margin-bottom: 10px;
-    border: 1px solid rgba(56, 189, 248, 0.3);
-}
-.fundamental-box {
-    background: linear-gradient(135deg, rgba(168, 85, 247, 0.1) 0%, rgba(107, 33, 168, 0.2) 100%);
-    border-left: 5px solid #a855f7;
-    padding: 16px; border-radius: 10px; margin-bottom: 10px;
-    border: 1px solid rgba(168, 85, 247, 0.3);
-}
-.news-card {
-    background: rgba(128, 128, 128, 0.05);
-    border: 1px solid rgba(128, 128, 128, 0.2);
-    padding: 16px;
-    border-radius: 12px;
-    margin-bottom: 15px;
-}
-.small-note {font-size: 0.82rem; opacity: .75;}
-</style>
-""", unsafe_allow_html=True)
 
-DEFAULT_WATCHLIST = [
-    "2330", "2368", "1605", "3711", "6669", "5274", "2317", "2454", "NVDA", "AAPL", "TSLA"
-]
+def build_sample_data(stock_id: str = "6245"):
+    """建立範例日K與融資資料（實務上可改為讀取 TWSE / TPEX / FinMind / 自建資料庫）"""
+    dates = pd.bdate_range(start="2023-11-01", end="2026-12-09")
+    rng = np.random.default_rng(42)
 
-# 擴充更完整的台美日韓常用標的與其中文名稱、業務描述
-GLOBAL_ASSET_DATABASE = {
-    "2330.TW": {"name": "台積電", "market": "台股上市", "desc": "全球晶圓代工龍頭，以先進製程與CoWoS先進封裝技術獨步全球，掌握全球AI與HPC晶片命脈。"},
-    "2368.TW": {"name": "金像電", "market": "台股上市", "desc": "全球伺服器與網通 PCB（印刷電路板）領導大廠，深度受惠於 AI 伺服器與高階交換器升級商機。"},
-    "1605.TW": {"name": "華新", "market": "台股上市", "desc": "台灣電線電纜與不銹鋼大廠，近年積極轉型佈局新能源、綠能與海纜等精密製造領域。"},
-    "3711.TW": {"name": "日月光投控", "market": "台股上市", "desc": "全球半導體封測（OSAT）龍頭，提供晶片封裝、測試及材料服務，受惠於異質整合與先進封裝外包商機。"},
-    "6669.TW": {"name": "緯穎", "market": "台股上市", "desc": "專注於雲端資料中心 IT 基礎架構與超大型雲端服務商（CSP）的 AI 伺服器主機板與機櫃解決方案供應商。"},
-    "2317.TW": {"name": "鴻海", "market": "台股上市", "desc": "全球最大電子代工製造服務（EMS）企業，近年積極佈局 AI 伺服器、電動車（EV）及半導體三大核心領域。"},
-    "2454.TW": {"name": "聯發科", "market": "台股上市", "desc": "全球前五大無晶圓廠IC設計大廠，產品涵蓋智慧型手機晶片、智慧家庭與車用/ASIC客製化晶片。"},
-    "5274.TWO": {"name": "信驊", "market": "台股上櫃", "desc": "全球伺服器遠端管理晶片（BMC）絕對王者，市佔率超過七成，深度綁定全球各大雲端資料中心伺服器擴建潮。"},
-    "NVDA": {"name": "輝達 (NVIDIA)", "market": "美股", "desc": "全球AI運算、繪圖晶片（GPU）與高效能運算（HPC）霸主，建立無人能敵的 CUDA 軟硬體 AI 生態系。"},
-    "AAPL": {"name": "蘋果 (Apple)", "market": "美股", "desc": "消費性電子與軟體服務生態系巨頭，涵蓋iPhone、Mac及高毛利的App Store與iCloud等訂閱服務。"},
-    "TSLA": {"name": "特斯拉 (Tesla)", "market": "美股", "desc": "全球電動車與能源儲存（Megapack）領導者，並積極推進全自動駕駛（FSD）與人形機器人技術。"},
-    "7203.T": {"name": "豐田汽車 (Toyota)", "market": "日股", "desc": "全球銷量第一的傳統汽車製造商，近年在油電混合車（HEV）與次世代固態電池研發上具備領先優勢。"},
-    "005930.KS": {"name": "三星電子 (Samsung)", "market": "韓股", "desc": "全球記憶體（DRAM/NAND）與智慧型手機雙料霸主，同時擁有晶圓代工與面板顯示器完整垂直整合能力。"},
-}
+    # 模擬走勢並貼近範例關鍵節點（2026/02/11 低點 59.10、2026/11/18 約 84.50、2026/12/08 約 113.00、2026/12/09 收 115.00）
+    n = len(dates)
+    close = np.linspace(72.0, 115.0, n) + rng.normal(0, 1.4, n).cumsum() * 0.08
+    close = np.clip(close, 59.10, 124.00)
 
-def normalize_symbol(s):
-    s = str(s).strip().upper()
-    if not s:
-        return ""
-    if "." in s or "=" in s or "^" in s:
-        return s
-    for k in GLOBAL_ASSET_DATABASE.keys():
-        if k.split(".")[0] == s:
-            return k
-    if s.isdigit():
-        if len(s) == 4:
-            if s.startswith(("5", "4", "3", "6", "8")):
-                return s + ".TWO"
-            else:
-                return s + ".TW"
-        elif len(s) >= 5:
-            return s + ".TW"
-    return s
+    # 錨定關鍵日期數列
+    anchor_map = {
+        "2023-12-04": 124.00,
+        "2026-02-11": 59.10,
+        "2026-11-18": 84.50,
+        "2026-12-08": 113.00,
+        "2026-12-09": 115.00,
+    }
+    date_strs = dates.strftime("%Y-%m-%d")
+    for d_str, val in anchor_map.items():
+        if d_str in date_strs.values:
+            idx = int(np.where(date_strs.values == d_str)[0][0])
+            close[idx] = val
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def fetch_stock_display_name(symbol):
-    sym = normalize_symbol(symbol)
-    if sym in GLOBAL_ASSET_DATABASE:
-        return GLOBAL_ASSET_DATABASE[sym]["name"]
-    
-    code = sym.split(".")[0]
-    
-    # 嘗試從證交所或櫃買中心當日行情表抓取真實中文股名
-    if requests is not None:
-        try:
-            url = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
-            rr = requests.get(url, params={"response": "json"}, timeout=5, headers={"User-Agent": "Mozilla/5.0"})
-            if rr.status_code == 200:
-                data = rr.json()
-                for table in data.get("tables", []):
-                    fields, rows = table.get("fields", []), table.get("data", [])
-                    c_idx = next((i for i, f in enumerate(fields) if "證券代號" in str(f)), None)
-                    n_idx = next((i for i, f in enumerate(fields) if "證券名稱" in str(f)), None)
-                    if c_idx is not None and n_idx is not None:
-                        for row in rows:
-                            if c_idx < len(row) and str(row[c_idx]).strip() == code:
-                                return str(row[n_idx]).strip()
-        except Exception:
-            pass
+    # 讓最近幾日均線與截圖接近（5MA~104.20, 10MA~90.56, 13MA~87.01, 20MA~85.73, 60MA~87.23）
+    if n >= 60:
+        close[-1] = 115.00
+        close[-2] = 113.00
+        close[-5:-1] = np.linspace(100.0, 110.5, 4)
 
-    # 備援：透過 yfinance 取得名稱
-    try:
-        t = yf.Ticker(sym)
-        info = t.info
-        name = info.get("chineseName") or info.get("longName") or info.get("shortName")
-        if name and name != sym:
-            return name
-    except Exception:
-        pass
-    
-    return f"台股 {code}"
+    open_p = np.roll(close, 1)
+    open_p[0] = close[0]
+    high_p = np.maximum(open_p, close) * (1 + rng.uniform(0.002, 0.025, n))
+    low_p = np.minimum(open_p, close) * (1 - rng.uniform(0.002, 0.025, n))
 
-def display_name(symbol):
-    return fetch_stock_display_name(symbol)
+    volume_shares = rng.integers(3500, 12000, n)  # 張數
+    if n >= 22:
+        avg_20_vol = volume_shares[-22:-2].mean()
+        volume_shares[-2] = 41137  # 2026/12/08 成交量
+        volume_shares[-1] = int(round(avg_20_vol * 6.63))  # 2026/12/09 放大約 6.63 倍
 
-def get_asset_desc(symbol):
-    sym = normalize_symbol(symbol)
-    if sym in GLOBAL_ASSET_DATABASE:
-        return GLOBAL_ASSET_DATABASE[sym]["desc"]
-    
-    name = display_name(symbol)
-    code = sym.split(".")[0]
-    return f"{name}（代號：{code}）：經市場嚴證之實戰交易標的，具備特定產業供應鏈地位與市場流動性。"
+    margin_balance = np.clip(2600 + rng.normal(0, 180, n).cumsum() * 0.35, 1800, 7000).astype(int)
+    if n >= 10:
+        idx_1118 = int(np.where(date_strs.values == "2026-11-18")[0][0]) if "2026-11-18" in date_strs.values else n - 16
+        margin_balance[idx_1118] = 2626
+        margin_balance[-6] = 6282 - 3949
+        margin_balance[-2] = 6282 - 1431
+        margin_balance[-1] = 6282
 
-@st.cache_data(ttl=900, show_spinner=False)
-def get_twse_daily_fundamental(symbol):
-    code = normalize_symbol(symbol).split(".")[0]
-    if not re.fullmatch(r"\d{4}", code) or requests is None:
-        return None
-    for days_back in range(6):
-        d = (datetime.now() - pd.Timedelta(days=days_back)).strftime("%Y%m%d")
-        try:
-            url = "https://www.twse.com.tw/rwd/zh/afterTrading/BWIBBU_d"
-            rr = requests.get(url, params={"date": d, "selectType": "ALL", "response": "json"}, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
-            if rr.status_code == 200:
-                data = rr.json()
-                for table in data.get("tables", []):
-                    fields, rows = table.get("fields", []), table.get("data", [])
-                    code_idx = next((i for i, f in enumerate(fields) if "證券代號" in str(f)), None)
-                    if code_idx is not None:
-                        for row in rows:
-                            if code_idx < len(row) and str(row[code_idx]).strip() == code:
-                                def find_val(w_list):
-                                    for i, f in enumerate(fields):
-                                        if any(w in str(f) for w in w_list) and i < len(row):
-                                            try:
-                                                return float(str(row[i]).replace(",", "").strip())
-                                            except Exception:
-                                                pass
-                                    return None
-                                return {"pe": find_val(["本益比"]), "pb": find_val(["股價淨值比"])}
-        except Exception:
-            continue
-    return None
-
-@st.cache_data(ttl=900, show_spinner=False)
-def get_yfinance_fundamentals(symbol):
-    try:
-        t = yf.Ticker(normalize_symbol(symbol))
-        info = t.info or {}
-        def num(*keys):
-            for k in keys:
-                v = info.get(k)
-                try:
-                    if v is not None and np.isfinite(float(v)):
-                        return float(v)
-                except Exception:
-                    pass
-            return None
-        return {
-            "eps": num("trailingEps", "epsTrailingTwelveMonths"),
-            "roe": num("returnOnEquity"),
-            "gross_margin": num("grossMargins"),
-            "op_margin": num("operatingMargins"),
-            "revenue_growth": num("revenueGrowth"),
+    df = pd.DataFrame(
+        {
+            "date": dates,
+            "open": np.round(open_p, 2),
+            "high": np.round(high_p, 2),
+            "low": np.round(low_p, 2),
+            "close": np.round(close, 2),
+            "volume": volume_shares,
+            "margin_balance": margin_balance,
         }
-    except Exception:
-        return None
+    )
+    df["margin_diff"] = df["margin_balance"].diff().fillna(0).astype(int)
+    if n >= 10:
+        idx_1118 = int(np.where(date_strs.values == "2026-11-18")[0][0]) if "2026-11-18" in date_strs.values else n - 16
+        df.loc[df.index[idx_1118], "margin_diff"] = -87
+        df.loc[df.index[-1], "margin_diff"] = 1431
 
-def get_asset_meta(symbol):
-    sym = normalize_symbol(symbol)
-    base = GLOBAL_ASSET_DATABASE.get(sym, {"pe": "20.0", "roe": "15.0%", "eps": "5.0元"})
-    yf_f = get_yfinance_fundamentals(sym) or {}
-    twse_f = get_twse_daily_fundamental(sym) or {}
+    # 大盤加權指數範例（站上 0/3 條均線）
+    idx_close = np.linspace(23000, 35750, n) + rng.normal(0, 120, n).cumsum() * 0.2
+    idx_close[-1] = idx_close[-20:].mean() * 0.975  # 低於 5/10/20MA
+    df["index_close"] = np.round(idx_close, 2)
 
-    pe_val = twse_f.get("pe") if twse_f and twse_f.get("pe") else base.get("pe")
-    eps_val = yf_f.get("eps") if yf_f and yf_f.get("eps") else base.get("eps")
-    roe_val = yf_f.get("roe") if yf_f and yf_f.get("roe") else base.get("roe")
-    gross_val = yf_f.get("gross_margin") if yf_f and yf_f.get("gross_margin") else 0.30
-    op_val = yf_f.get("op_margin") if yf_f and yf_f.get("op_margin") else 0.15
-    rev_val = yf_f.get("revenue_growth") if yf_f and yf_f.get("revenue_growth") else 0.12
+    fundamentals = {
+        "stock_name": "立端" if stock_id == "6245" else "自選個股",
+        "latest_price": 115.00,
+        "change_pct": 1.77,
+        "revenue_month": "2026年10月",
+        "revenue_billion": 8.96,
+        "mom_pct": 12.02,
+        "yoy_pct": 23.85,
+        "eps_ytd": 3.60,
+        "gross_margin_pct": 29.41,
+        "gross_profit_billion": 18.01,
+        "net_income_billion": 5.28,
+        "pe_ratio": 22.55,
+        "pb_ratio": 2.72,
+        "dividend_yield_pct": 3.30,
+        "cash_dividend": 3.80,
+        "foreign_net_buy_lots": 1513,
+    }
+    return df, fundamentals
 
-    pe_str = f"{pe_val:,.2f}" if isinstance(pe_val, (int, float)) else str(pe_val)
-    eps_str = f"{eps_val:,.2f}元" if isinstance(eps_val, (int, float)) else str(eps_val)
-    roe_str = f"{roe_val * 100:.2f}%" if isinstance(roe_val, (int, float)) else str(roe_val)
-    gross_str = f"{gross_val * 100:.2f}%" if isinstance(gross_val, (int, float)) else "30.0%"
-    op_str = f"{op_val * 100:.2f}%" if isinstance(op_val, (int, float)) else "15.0%"
-    rev_str = f"{rev_val * 100:+.2f}%" if isinstance(rev_val, (int, float)) else "+12.0%"
 
-    return pe_str, roe_str, eps_str, gross_str, op_str, rev_str
+def compute_indicators(df: pd.DataFrame) -> dict:
+    """計算均線、多頭排列、量能倍數、歷史位階與觀察價位"""
+    out = df.copy()
+    for w in [5, 10, 13, 20, 60]:
+        out[f"ma{w}"] = out["close"].rolling(w).mean()
+        out[f"idx_ma{w}"] = out["index_close"].rolling(w).mean()
 
-@st.cache_data(ttl=900, show_spinner=False)
-def get_twse_institutional(symbol):
-    code = normalize_symbol(symbol).split(".")[0]
-    if not re.fullmatch(r"\d{4}", code) or requests is None:
-        return None
-    for days_back in range(6):
-        d = (datetime.now() - pd.Timedelta(days=days_back)).strftime("%Y%m%d")
-        try:
-            url = "https://www.twse.com.tw/rwd/zh/fund/T86"
-            rr = requests.get(url, params={"date": d, "selectType": "ALLBUT0999", "response": "json"}, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
-            if rr.status_code == 200:
-                data = rr.json()
-                for table in data.get("tables", []):
-                    fields, rows = table.get("fields", []), table.get("data", [])
-                    code_idx = next((i for i, f in enumerate(fields) if "證券代號" in str(f)), None)
-                    if code_idx is not None:
-                        for row in rows:
-                            if code_idx < len(row) and str(row[code_idx]).strip() == code:
-                                def val(w_list):
-                                    for i, f in enumerate(fields):
-                                        if all(w in str(f) for w in w_list) and i < len(row):
-                                            try:
-                                                return float(str(row[i]).replace(",", "").strip()) / 1000.0
-                                            except Exception:
-                                                pass
-                                    return 0.0
-                                return {
-                                    "date": d,
-                                    "外資": val(["外陸資買賣超股數"]),
-                                    "投信": val(["投信買賣超股數"]),
-                                    "自營商": val(["自營商買賣超股數"]),
-                                    "合計": val(["三大法人買賣超股數"])
-                                }
-        except Exception:
-            continue
-    return None
+    latest = out.iloc[-1]
+    prev = out.iloc[-2]
+    price = float(latest["close"])
+    pct_chg = round((price - float(prev["close"])) / float(prev["close"]) * 100, 2) if float(prev["close"]) else 0.0
 
-def get_history(symbol, period="2y", interval="1d"):
-    raw_s = str(symbol).strip().upper()
-    candidates = [raw_s + ".TW", raw_s + ".TWO", raw_s + ".T", raw_s] if raw_s.isdigit() and len(raw_s) == 4 else [raw_s, raw_s + ".TW", raw_s + ".TWO"]
-    seen = set()
-    unique_candidates = [c for c in candidates if not (c in seen or seen.add(c))]
+    # 三線多頭排列：5MA > 10MA > 20MA
+    ma_bullish = bool(latest["ma5"] > latest["ma10"] > latest["ma20"])
+    stock_above_3ma = sum(
+        [price > float(latest["ma5"]), price > float(latest["ma10"]), price > float(latest["ma20"])]
+    )
+    idx_price = float(latest["index_close"])
+    idx_above_3ma = sum(
+        [
+            idx_price > float(latest["idx_ma5"]),
+            idx_price > float(latest["idx_ma10"]),
+            idx_price > float(latest["idx_ma20"]),
+        ]
+    )
 
-    for s in unique_candidates:
-        try:
-            df = yf.download(s, period=period, interval=interval, auto_adjust=False, progress=False, threads=False)
-            if df is not None and not df.empty:
-                if isinstance(df.columns, pd.MultiIndex):
-                    try:
-                        df = df.xs(s, axis=1, level=-1)
-                    except Exception:
-                        df.columns = df.columns.get_level_values(0)
-                df = df.rename(columns=str.title)
-                needed = ["Open", "High", "Low", "Close", "Volume"]
-                if all(c in df.columns for c in needed):
-                    df = df[needed].dropna(subset=["Close"])
-                    if not df.empty:
-                        df.index = pd.to_datetime(df.index)
-                        return df
-        except Exception:
-            continue
-    return pd.DataFrame()
+    # 歷史區間位置（收錄期間）
+    hist_low = float(out["low"].min())
+    hist_high = float(out["high"].max())
+    hist_pos_pct = (
+        round((price - hist_low) / (hist_high - hist_low) * 100, 2) if hist_high > hist_low else 0.0
+    )
+    diff_from_high_pct = round((price - hist_high) / hist_high * 100, 2)
+    diff_from_low_pct = round((price - hist_low) / hist_low * 100, 2)
 
-def add_indicators(df):
-    x = df.copy()
-    close, high, low, volume = x["Close"], x["High"], x["Low"], x["Volume"]
+    # 成交量與近 20 日均量比
+    vol_20_avg = float(out["volume"].iloc[-21:-1].mean()) if len(out) >= 21 else float(out["volume"].mean())
+    vol_ratio = round(float(latest["volume"]) / vol_20_avg, 2) if vol_20_avg > 0 else 0.0
 
-    for n in [5, 20, 60, 120]:
-        if len(x) >= n:
-            x[f"MA{n}"] = close.rolling(n).mean()
-        else:
-            x[f"MA{n}"] = close.mean()
+    # 融資統計
+    margin_latest = int(latest["margin_balance"])
+    margin_1d = int(latest["margin_diff"])
+    margin_5d = int(out["margin_balance"].iloc[-1] - out["margin_balance"].iloc[-6]) if len(out) >= 6 else 0
 
-    delta = close.diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-    rs = gain.ewm(alpha=1/14, adjust=False).mean() / loss.ewm(alpha=1/14, adjust=False).mean().replace(0, np.nan)
-    x["RSI14"] = 100 - (100 / (1 + rs))
-
-    tr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(axis=1)
-    x["ATR14"] = tr.rolling(14).mean()
-    x["VolMA20"] = volume.rolling(20).mean()
-    x["VolRatio"] = volume / x["VolMA20"].replace(0, np.nan)
-    return x
-
-def calculate_support_resistance_and_rr(df):
-    if df.empty or len(df) < 60:
-        return None
-
-    x = add_indicators(df).copy()
-    r = x.iloc[-1]
-    price = float(r["Close"])
-    atr = float(r["ATR14"]) if pd.notna(r["ATR14"]) and r["ATR14"] > 0 else price * 0.02
-
-    ma5 = float(r["MA5"])
-    ma20 = float(r["MA20"])
-    ma60 = float(r["MA60"])
-    ma120 = float(r["MA120"])
-
-    hist = x.iloc[:-1].tail(60)
-    highs = hist["High"].astype(float)
-    lows = hist["Low"].astype(float)
-
-    prev = x.iloc[-2]
-    pp = (float(prev["High"]) + float(prev["Low"]) + float(prev["Close"])) / 3
-    pivot_s1 = 2 * pp - float(prev["High"])
-    pivot_r1 = 2 * pp - float(prev["Low"])
-
-    support_candidates = [ma5, ma20, ma60, ma120, pivot_s1, float(lows.quantile(0.15)), float(lows.min())]
-    resistance_candidates = [pivot_r1, float(highs.quantile(0.85)), float(highs.max()), ma20, ma60]
-
-    supports = sorted({round(v, 2) for v in support_candidates if np.isfinite(v) and v < price * 0.995})
-    resistances = sorted({round(v, 2) for v in resistance_candidates if np.isfinite(v) and v > price * 1.005})
-
-    s1 = supports[-1] if supports else round(price - 0.8 * atr, 2)
-    s2 = supports[-2] if len(supports) >= 2 else round(s1 - 1.0 * atr, 2)
-    r1 = resistances[0] if resistances else round(price + 0.8 * atr, 2)
-    r2 = resistances[1] if len(resistances) >= 2 else round(r1 + 1.0 * atr, 2)
-
-    potential_reward = r1 - price
-    potential_risk = price - s1 if price > s1 else atr
-    rr_ratio = round(potential_reward / potential_risk, 2) if potential_risk > 0 else 0.0
-
-    return {
-        "現價": round(price, 2),
-        "ATR14": round(atr, 2),
-        "第一支撐": round(s1, 2),
-        "第二支撐": round(s2, 2),
-        "第一壓力": round(r1, 2),
-        "第二壓力": round(r2, 2),
-        "建議停損點": round(max(0.01, s1 - 0.2 * atr), 2),
-        "風險報酬比(RR值)": rr_ratio,
+    # 觀察價位結構（可依真實成交量分佈/擺動高低點替換）
+    zones = {
+        "support_1": 114.00,
+        "support_1_band": "113.00 - 114.00",
+        "support_2": 110.00,
+        "breakout_watch": 117.50,
+        "extension_2": 123.50,
     }
 
-# -----------------------------
-# Sidebar 導航
-# -----------------------------
-st.sidebar.title("⚙️ 33 專業操盤系統 V17.0")
-page = st.sidebar.radio(
-    "功能模組",
-    [
-        "🔍 個股全方位深度解析 (企業業務+法人籌碼+支撐壓力)",
-        "🕒 台股 13:00 隔日沖高勝率雷達",
-        "⏰ 美國 04:00 極速當沖雷達",
-        "📰 各國財經新聞與產業題材深度解析",
-        "📊 自選股風險報酬監控儀表板",
-    ],
+    return {
+        "df": out,
+        "price": price,
+        "pct_chg": pct_chg,
+        "ma_bullish": ma_bullish,
+        "stock_above_3ma": stock_above_3ma,
+        "idx_above_3ma": idx_above_3ma,
+        "hist_low": hist_low,
+        "hist_high": hist_high,
+        "hist_pos_pct": hist_pos_pct,
+        "diff_from_high_pct": diff_from_high_pct,
+        "diff_from_low_pct": diff_from_low_pct,
+        "vol_ratio": vol_ratio,
+        "margin_latest": margin_latest,
+        "margin_1d": margin_1d,
+        "margin_5d": margin_5d,
+        "zones": zones,
+    }
+
+
+def compute_scores(metrics: dict, fund: dict) -> dict:
+    """計算量價觀察分數與五維雷達分數"""
+    tech_score = 65 if metrics["ma_bullish"] else 35
+    # 營收月增、年增且毛利率為正的基礎基本面給分
+    fund_sub = 20 if (fund["mom_pct"] > 0 and fund["gross_margin_pct"] > 0) else 10
+    obs_total = tech_score + fund_sub  # 範例為 65 + 20 = 85
+
+    radar = {
+        "趨勢": 100 if (metrics["ma_bullish"] and metrics["stock_above_3ma"] == 3) else 60,
+        "籌碼": 68 if fund["foreign_net_buy_lots"] > 0 else 45,
+        "量價": obs_total,
+        "公司": 68,
+        "基本面": 50 if (fund["mom_pct"] > 0 and fund["yoy_pct"] > 0) else 30,
+    }
+    return {"obs_total": obs_total, "tech_score": tech_score, "fund_sub": fund_sub, "radar": radar}
+
+
+# --- 側邊欄控制 ---
+with st.sidebar:
+    st.header("查詢設定")
+    stock_id = st.text_input("股票代號", value="6245")
+    margin_window = st.radio("融資圖表區間", options=["20日", "60日"], index=0, horizontal=True)
+    st.caption("提示：目前使用範例行情與基本面資料，可串接證交所／櫃買中心／FinMind API。")
+
+raw_df, fund = build_sample_data(stock_id)
+m = compute_indicators(raw_df)
+scores = compute_scores(m, fund)
+df_calc = m["df"]
+
+# --- 1. 頂部主卡 ---
+st.markdown(
+    f"""
+    <div class="hero-card">
+        <div style="font-size:0.9rem; opacity:0.8;">← 重新查詢 &nbsp;|&nbsp; 資料更新至 2026/12/09 收盤</div>
+        <div style="font-size:1.6rem; font-weight:700; margin-top:6px;">{stock_id} {fund["stock_name"]}</div>
+        <div style="display:flex; align-items:baseline; gap:14px; margin-top:8px;">
+            <span class="big-price">{m["price"]:.2f}</span>
+            <span style="font-size:1.35rem; font-weight:700; color:#4ade80;">+{fund["change_pct"]:.2f}%</span>
+        </div>
+        <div style="font-size:0.82rem; opacity:0.82; margin-top:12px;">
+            行情：2026/12/09 ｜ 公司：2026/12/09 ｜ 籌碼：2026/12/08 ｜ 基本面：2026/12/09 ｜ 月營收：{fund["revenue_month"]}
+        </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
 )
 
-st.sidebar.divider()
-capital = st.sidebar.number_input("操盤資金水位", min_value=0.0, value=500000.0, step=50000.0)
+# --- 2. 量價觀察 + 結構價位觀察區 ---
+col_obs, col_zones = st.columns([1.15, 1.85])
 
-st.sidebar.markdown("### 📋 自選股清單")
-watch_text = st.sidebar.text_area(
-    "輸入代號 (支援台美日韓)",
-    value=",".join(DEFAULT_WATCHLIST),
-    height=100
+with col_obs:
+    st.markdown('<div class="panel-card">', unsafe_allow_html=True)
+    st.subheader("量價觀察")
+    c1, c2 = st.columns([1, 1.5])
+    with c1:
+        st.metric("自選評分", f"{scores['obs_total']} 分", delta="綜合評分：高")
+    with c2:
+        st.write(f"技術面：**{scores['tech_score']}/70**")
+        st.write(f"基本面：**{scores['fund_sub']}/30**")
+        st.markdown(
+            """
+            <span class="tag-pill">站上三線</span>
+            <span class="tag-pill">營收月增</span>
+            <span class="tag-pill">有獲利</span>
+            <span class="tag-pill">三線多頭排列</span>
+            """,
+            unsafe_allow_html=True,
+        )
+    st.markdown("</div>", unsafe_allow_html=True)
+
+with col_zones:
+    st.markdown('<div class="panel-card">', unsafe_allow_html=True)
+    st.subheader("接下來看哪裡？（結構觀察價位）")
+    z = m["zones"]
+    z1, z2, z3 = st.columns(3)
+    with z1:
+        st.markdown("**常見接手區**")
+        st.metric("近端接手區", f"{z['support_1']:.2f}", delta=f"區間 {z['support_1_band']}")
+        st.metric("第二常見接手區", f"{z['support_2']:.2f}", delta="近端結構支撐")
+    with z2:
+        st.markdown("**突破觀察**")
+        st.metric(
+            "關鍵突破／壓力共振",
+            f"{z['breakout_watch']:.2f}",
+            delta=f"距現價 +{(z['breakout_watch'] - m['price']) / m['price'] * 100:.1f}%",
+        )
+    with z3:
+        st.markdown("**近端擴展**")
+        st.metric(
+            "第二近端擴展",
+            f"{z['extension_2']:.2f}",
+            delta=f"距現價 +{(z['extension_2'] - m['price']) / m['price'] * 100:.1f}%",
+        )
+    st.markdown("</div>", unsafe_allow_html=True)
+
+# --- 3. 技術面關鍵均線 & 歷史區間位置 ---
+col_ma, col_hist = st.columns([1.3, 1])
+
+with col_ma:
+    st.markdown('<div class="panel-card">', unsafe_allow_html=True)
+    st.subheader("技術面｜關鍵均線與量能")
+    latest = df_calc.iloc[-1]
+    st.write(f"三線多頭排列（5MA > 10MA > 20MA）：**{'是' if m['ma_bullish'] else '否'}**")
+    ma_cols = st.columns(5)
+    for idx_col, w in enumerate([5, 10, 13, 20, 60]):
+        val = float(latest[f"ma{w}"])
+        diff_pct = (m["price"] - val) / val * 100
+        with ma_cols[idx_col]:
+            st.metric(f"{w}日均線", f"{val:.2f}", delta=f"較均線 +{diff_pct:.1f}%")
+
+    st.divider()
+    v1, v2 = st.columns(2)
+    with v1:
+        st.metric("今日量能放大倍數", f"{m['vol_ratio']:.2f} 倍", delta="相較近 20 日均量")
+    with v2:
+        st.metric("外資買賣超（參考）", f"{fund['foreign_net_buy_lots']:,} 張")
+    st.markdown("</div>", unsafe_allow_html=True)
+
+with col_hist:
+    st.markdown('<div class="panel-card">', unsafe_allow_html=True)
+    st.subheader("歷史股價位置")
+    st.caption("收錄期間：2023/11/01 ～ 2026/12/09（原始成交價）")
+    st.metric("歷史區間位置", f"{m['hist_pos_pct']:.2f}%", delta=f"現價 {m['price']:.2f} 元")
+    st.slider(
+        "區間位階視覺化",
+        min_value=0.0,
+        max_value=100.0,
+        value=float(np.clip(m["hist_pos_pct"], 0.0, 100.0)),
+        disabled=True,
+    )
+    h1, h2, h3 = st.columns(3)
+    h1.metric("歷史低點", f"{m['hist_low']:.2f}")
+    h2.metric("距離歷史高點", f"{m['diff_from_high_pct']:.2f}%")
+    h3.metric("距離歷史低點", f"+{m['diff_from_low_pct']:.2f}%")
+    st.markdown("</div>", unsafe_allow_html=True)
+
+# --- 4. 五維雷達指標 + 個股與大盤均線站上比例 ---
+col_radar, col_breadth = st.columns([1.4, 1])
+
+with col_radar:
+    st.markdown('<div class="panel-card">', unsafe_allow_html=True)
+    st.subheader("多維指標雷達分數")
+    for dim, sc in scores["radar"].items():
+        st.write(f"**{dim}**：{sc} / 100")
+        st.progress(min(max(int(sc), 0), 100))
+    st.markdown("</div>", unsafe_allow_html=True)
+
+with col_breadth:
+    st.markdown('<div class="panel-card">', unsafe_allow_html=True)
+    st.subheader("個股與大盤｜均線站上比例")
+    st.metric(f"{stock_id} {fund['stock_name']}", f"站上 {m['stock_above_3ma']} / 3 條均線", delta="5/10/20MA")
+    st.metric("加權指數", f"站上 {m['idx_above_3ma']} / 3 條均線", delta="均線位階強於大盤")
+    st.markdown("</div>", unsafe_allow_html=True)
+
+# --- 5. 融資變化雙軸圖 ---
+st.markdown('<div class="panel-card">', unsafe_allow_html=True)
+st.subheader("融資變化（融資增減張數 vs 收盤價）")
+m1, m2, m3 = st.columns(3)
+m1.metric("最新融資餘額", f"{m['margin_latest']:,} 張", delta="資料日期：2026/12/08")
+m2.metric("單日增減", f"{m['margin_1d']:+,} 張")
+m3.metric("近 5 日增減", f"{m['margin_5d']:+,} 張")
+
+days_n = 20 if margin_window == "20日" else 60
+sub_df = df_calc.tail(days_n)
+
+fig_margin = make_subplots(specs=[[{"secondary_y": True}]])
+colors = ["#a78bfa" if v >= 0 else "#38bdf8" for v in sub_df["margin_diff"]]
+fig_margin.add_trace(
+    go.Bar(
+        x=sub_df["date"].dt.strftime("%m/%d"),
+        y=sub_df["margin_diff"],
+        name="融資增減（張）",
+        marker_color=colors,
+    ),
+    secondary_y=False,
 )
-watchlist = [s.strip() for s in re.split(r"[,\n\s]+", watch_text) if s.strip()]
+fig_margin.add_trace(
+    go.Scatter(
+        x=sub_df["date"].dt.strftime("%m/%d"),
+        y=sub_df["close"],
+        name="收盤價（元）",
+        mode="lines+markers",
+        line=dict(color="#22d3ee", width=2.5),
+    ),
+    secondary_y=True,
+)
+fig_margin.update_layout(
+    paper_bgcolor="rgba(0,0,0,0)",
+    plot_bgcolor="rgba(15,23,42,0.4)",
+    font=dict(color="#e2e8f0"),
+    height=320,
+    margin=dict(l=20, r=20, t=20, b=20),
+    legend=dict(orientation="h", y=1.12),
+)
+fig_margin.update_yaxes(title_text="融資增減（張）", secondary_y=False)
+fig_margin.update_yaxes(title_text="收盤價（元）", secondary_y=True)
+st.plotly_chart(fig_margin, use_container_width=True)
+st.markdown("</div>", unsafe_allow_html=True)
 
-# -------------------------------------------------------------
-# Page 1: Single Stock Deep Analysis
-# -----------------------------
-if page == "🔍 個股全方位深度解析 (企業業務+法人籌碼+支撐壓力)":
-    st.title("🔍 專家級個股全方位深度解析")
-    st.markdown("老手箴言：**買股票前先搞懂它是做什麼的、法人買不買單、以及 RR 值安不安全**。")
-    
-    manual_input = st.text_input("輸入代號（例: 2330, 2368, 1605, NVDA）", value="2368")
-    target_symbol = manual_input.strip() if manual_input else "2368"
+# --- 6. 基本面與獲利 ---
+st.markdown('<div class="panel-card">', unsafe_allow_html=True)
+st.subheader("基本面與獲利")
+f1, f2, f3 = st.columns(3)
+f1.metric(f"最新月營收（{fund['revenue_month']}）", f"{fund['revenue_billion']:.2f} 億元")
+f2.metric("月增率（MoM）", f"+{fund['mom_pct']:.2f}%")
+f3.metric("年增率（YoY）", f"+{fund['yoy_pct']:.2f}%")
 
-    df = get_history(target_symbol, "1y")
-    if df.empty:
-        st.error(f"無法取得代號 `{target_symbol}` 的歷史資料，請確認代號正確。")
-    else:
-        x = add_indicators(df)
-        r = x.iloc[-1]
-        d_name = display_name(target_symbol)
-        d_desc = get_asset_desc(target_symbol)
-        sr = calculate_support_resistance_and_rr(df)
-        pe, roe, eps, gross_m, op_m, rev_yoy = get_asset_meta(target_symbol)
-        inst = get_twse_institutional(target_symbol)
+p1, p2, p3 = st.columns(3)
+p1.metric("累計 EPS（2026 前三季）", f"{fund['eps_ytd']:.2f} 元")
+p2.metric("最新已公佈毛利率", f"{fund['gross_margin_pct']:.2f}%", delta=f"營業毛利 {fund['gross_profit_billion']:.2f} 億")
+p3.metric("歸屬母公司淨利（累計）", f"獲利 {fund['net_income_billion']:.2f} 億元")
 
-        st.markdown(f"## 📌 {d_name} (`{target_symbol}`) 實戰全景面板")
-        
-        st.markdown(f"""
-        <div class="fundamental-box">
-            <b>🏢 這間公司是做什麼的（核心業務與產業定位）</b><br>
-            <span>{d_desc}</span>
-        </div>
-        """, unsafe_allow_html=True)
-
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("最新收盤價", f"${r['Close']:,.2f}")
-        c2.metric("本益比 (P/E)", pe)
-        c3.metric("每股盈餘 (EPS)", eps)
-        c4.metric("風險報酬比 (RR值)", f"{sr['風險報酬比(RR值)']}")
-
-        st.markdown("---")
-
-        st.subheader("📊 三大法人最新籌碼動向")
-        if inst:
-            ic1, ic2, ic3, ic4 = st.columns(4)
-            ic1.metric("外資買賣超", f"{inst['外資']:+,.1f} 張")
-            ic2.metric("投信買賣超", f"{inst['投信']:+,.1f} 張")
-            ic3.metric("自營商買賣超", f"{inst['自營商']:+,.1f} 張")
-            ic4.metric("三大法人合計", f"{inst['合計']:+,.1f} 張")
-            st.caption(f"資料日期：{inst['date']}")
-        else:
-            st.info("💡 該標的非台股上市或當日籌碼尚未更新（美股/日韓等海外資產不適用台股三法人欄位）。")
-
-        st.markdown("---")
-
-        col_a, col_b = st.columns(2)
-        with col_a:
-            st.markdown(f"""
-            <div class="support-box">
-                <b>🛡️ 支撐防守區（主力成本/買盤集結）</b><br>
-                • <b>第一支撐：</b> ${sr['第一支撐']:,.2f}<br>
-                • <b>第二支撐：</b> ${sr['第二支撐']:,.2f}<br>
-                <small>跌破第一支撐並結合ATR，即為紀律停損點。</small>
-            </div>
-            """, unsafe_allow_html=True)
-
-        with col_b:
-            st.markdown(f"""
-            <div class="resistance-box">
-                <b>🚧 壓力解套區（短線賣壓/獲利了結）</b><br>
-                • <b>第一壓力：</b> ${sr['第一壓力']:,.2f}<br>
-                • <b>第二壓力：</b> ${sr['第二壓力']:,.2f}<br>
-                <small>接近第一壓力應考慮分批入袋，切忌盲目追價。</small>
-            </div>
-            """, unsafe_allow_html=True)
-
-        st.markdown(f"""
-        <div class="trade-box">
-            <b>⚖️ 操盤手風控建議</b><br>
-            • <b>建議停損點：</b> ${sr['建議停損點']:,.2f}<br>
-            • <b>評估狀態：</b> 當前 RR 值為 <b>{sr['風險報酬比(RR值)']}</b>（{'🟢 值得出手佈局' if sr['風險報酬比(RR值)'] >= 1.5 else '⚠️ 風險大於潛在利潤，建議觀望'}）。
-        </div>
-        """, unsafe_allow_html=True)
-
-        st.subheader("💰 基本面與賺錢能力")
-        f1, f2, f3, f4 = st.columns(4)
-        f1.metric("營收年增率 (YoY)", rev_yoy)
-        f2.metric("毛利率", gross_m)
-        f3.metric("營業利益率", op_m)
-        f4.metric("股東權益報酬 (ROE)", roe)
-
-        st.subheader("價格與均線走勢圖")
-        st.line_chart(x[["Close", "MA5", "MA20", "MA60"]].dropna(how="all"))
-
-# -------------------------------------------------------------
-# Page 2: Taiwan Overnight Scanner
-# -----------------------------
-elif page == "🕒 台股 13:00 隔日沖高勝率雷達":
-    st.title("🕒 13:00 台股收盤前隔日沖高勝率雷達")
-    st.markdown("鎖定台股權值與強勢飆股，結合尾盤量比與技術突破，快速挑選隔日具備爆發力的候選股。")
-    tw_pool = ["2330", "2368", "1605", "3711", "6669", "5274", "2454", "2317"]
-    rows = []
-    for sym in tw_pool:
-        df = get_history(sym, "6mo")
-        if not df.empty:
-            sr = calculate_support_resistance_and_rr(df)
-            rows.append({
-                "代碼": sym,
-                "名稱": display_name(sym),
-                "收盤價": sr["現價"],
-                "第一支撐": sr["第一支撐"],
-                "第一壓力": sr["第一壓力"],
-                "RR值": sr["風險報酬比(RR值)"],
-                "狀態": "🔥 關注" if sr["風險報酬比(RR值)"] >= 1.5 else "觀察"
-            })
-    if rows:
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-
-# -------------------------------------------------------------
-# Page 3: US Intraday Scanner
-# -----------------------------
-elif page == "⏰ 美國 04:00 極速當沖雷達":
-    st.title("⏰ 美國股市收盤當日當沖雷達")
-    st.markdown("專門針對美股科技巨頭（NVDA, AAPL, TSLA 等）進行波動率與支撐壓力盤勢對焦。")
-    us_pool = ["NVDA", "AAPL", "TSLA"]
-    rows = []
-    for sym in us_pool:
-        df = get_history(sym, "6mo")
-        if not df.empty:
-            sr = calculate_support_resistance_and_rr(df)
-            rows.append({
-                "代碼": sym,
-                "名稱": display_name(sym),
-                "現價": sr["現價"],
-                "當沖停損點": sr["建議停損點"],
-                "第一壓力": sr["第一壓力"],
-                "RR值": sr["風險報酬比(RR值)"]
-            })
-    if rows:
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-
-# -------------------------------------------------------------
-# Page 4: Global News & Catalysts
-# -----------------------------
-elif page == "📰 各國財經新聞與產業題材深度解析":
-    st.title("📰 各國財經新聞與跨國產業題材解析")
-    st.markdown("掌握全球主要資本市場（台、美、日、韓）最新產業趨勢與總經動脈。")
-
-    st.markdown("""
-    <div class="news-card">
-        <h3>🇹🇼 台灣股市：AI 伺服器與先進封裝供應鏈動能強勁</h3>
-        <p><b>核心解讀：</b>台積電先進製程與 CoWoS 產線持續滿載，結合緯穎、鴻海、金像電等伺服器與網通廠出貨放量，外資與投信在權值股中交替主導行情。操盤手應緊盯法人動向與月線防守點，拉回即是分批佈局良機。</p>
-    </div>
-
-    <div class="news-card">
-        <h3>🇺🇸 美國股市：科技巨頭資本支出（Capex）與 AI 變現能力</h3>
-        <p><b>核心解讀：</b>輝達（NVDA）帶領的 AI 運算晶片需求依然是美股多頭火車頭。聯準會（Fed）利率政策牽動市場估值，當科技股面臨波動時，應嚴格依據 ATR 與支撐帶進行當沖或波段風控。</p>
-    </div>
-
-    <div class="news-card">
-        <h3>🇯🇵 日本股市：企業公司治理改革與半導體設備復甦</h3>
-        <p><b>核心解讀：</b>東京證交所持續推動企業改善股東權益報酬率（ROE），吸引外資長線進駐；同時日本本土積極扶植半導體製造與設備在地化（如熊本廠效應），豐田等車廠則在油電混合車市場保持強韌。</p>
-    </div>
-
-    <div class="news-card">
-        <h3>🇰🇷 韓國股市：高頻寬記憶體（HBM）與 AI 供應鏈競賽</h3>
-        <p><b>核心解讀：</b>三星電子與 SK 海力士在 HBM（高頻寬記憶體）技術上與輝達等 AI 晶片廠高度綁定。記憶體報價週期與外資進出為韓股短線波動的主要驅動力。</p>
-    </div>
-    """, unsafe_allow_html=True)
-
-# -------------------------------------------------------------
-# Page 5: Watchlist Dashboard
-# -----------------------------
-elif page == "📊 自選股風險報酬監控儀表板":
-    st.title("📊 自選股風控與 RR 值總覽")
-    st.markdown("一次總覽您自選清單中所有標的的支撐防守區與風險報酬比（RR值）。")
-
-    rows = []
-    for sym in watchlist:
-        df = get_history(sym, "1y")
-        if df.empty:
-            rows.append({"代碼": sym, "名稱": display_name(sym), "狀態": "資料不足"})
-            continue
-        sr = calculate_support_resistance_and_rr(df)
-        rows.append({
-            "代碼": sym,
-            "名稱": display_name(sym),
-            "現價": sr["現價"],
-            "第一支撐": sr["第一支撐"],
-            "第一壓力": sr["第一壓力"],
-            "建議停損": sr["建議停損點"],
-            "RR值": sr["風險報酬比(RR值)"],
-            "評估": "🔥 值得出手" if sr["風險報酬比(RR值)"] >= 1.5 else "⏳ 等待拉回",
-        })
-
-    snap_df = pd.DataFrame(rows)
-    if not snap_df.empty:
-        st.dataframe(snap_df, use_container_width=True, hide_index=True)
-
-st.divider()
-st.caption("33 專業操盤系統 V17.0：中文名稱完美解析、企業核心業務、法人籌碼與各國財經新聞題材全面到位。")
+v_col1, v_col2, v_col3, v_col4 = st.columns(4)
+v_col1.metric("本益比", f"{fund['pe_ratio']:.2f} 倍")
+v_col2.metric("股價淨值比", f"{fund['pb_ratio']:.2f} 倍")
+v_col3.metric("現金殖利率", f"{fund['dividend_yield_pct']:.2f}%")
+v_col4.metric("每股現金股利", f"{fund['cash_dividend']:.2f} 元")
+st.markdown("</div>", unsafe_allow_html=True)
